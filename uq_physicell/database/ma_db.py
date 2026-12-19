@@ -3,6 +3,7 @@ import sqlite3
 import pandas as pd
 import numpy as np
 import pickle
+import random
 import time
 from typing import Union
 
@@ -14,6 +15,10 @@ from pcdl import __version__ as pcdl_version
 from .compression import decompress_data, compress_data
 # Re-exported for backward compatibility: get_database_type moved to database.utils
 from .utils import get_database_type  # noqa: F401
+
+
+_SQLITE_BUSY_TIMEOUT_SECONDS = 5.0  # BUE sqllite waits for this time to see if it gains acces to the database.
+_SQLITE_RETRY_MAX_BACKOFF_SECONDS = 30.0 # BUE if no access sleep up to that many seconds then do a retry.
 
 
 def _safe_pickle_loads(data):
@@ -339,6 +344,8 @@ def insert_output(db_file: str, sample_id: int, replicate_id: int, result_data: 
 
     Raises:
         RuntimeError: If output insertion fails due to database errors.
+            Transient SQLite lock errors are retried with randomized backoff
+            until the write succeeds or the process is stopped.
 
     Example:
         >>> import pickle
@@ -349,30 +356,79 @@ def insert_output(db_file: str, sample_id: int, replicate_id: int, result_data: 
         >>> # With compression and a recorded seed
         >>> insert_output('study.db', 0, 1, serialized_data, compress=True, seed=1234567)
     """
-    conn = None
-    try:
-        conn = sqlite3.connect(db_file, timeout=30.0)  # 30 second timeout for busy database
-        cursor = conn.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL")  # Enable Write-Ahead Logging for concurrent writes
-        cursor.execute("PRAGMA synchronous=NORMAL")  # Balance durability with performance
-        cursor.execute("PRAGMA busy_timeout=30000")  # 30 second busy timeout in milliseconds
-        
-        # Compress if requested
-        if compress:
-            insert_blob = compress_data(result_data)
-        else:
-            insert_blob = result_data
-        
-        cursor.execute('INSERT INTO Output (SampleID, ReplicateID, Data, Seed) VALUES (?, ?, ?, ?)',
-                       (sample_id, int(replicate_id), sqlite3.Binary(insert_blob),
-                        int(seed) if seed is not None else None))
-        conn.commit()
+    # Compress once, outside the retry loop, so a transient lock does not repeat
+    # potentially expensive work for large simulation results.
+    if compress:
+        insert_blob = compress_data(result_data)
+    else:
+        insert_blob = result_data
 
+    backoff = 0.05
+    while True:
+        conn = None
+        try:
+            conn = sqlite3.connect(db_file, timeout=_SQLITE_BUSY_TIMEOUT_SECONDS)
+            cursor = conn.cursor()
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            # BUE: here database locked error happen.
+            cursor.execute(
+                'INSERT INTO Output (SampleID, ReplicateID, Data, Seed) VALUES (?, ?, ?, ?)',
+                (sample_id, int(replicate_id), sqlite3.Binary(insert_blob),
+                 int(seed) if seed is not None else None),
+            )
+            conn.commit()
+            return
+        except sqlite3.OperationalError as e:
+            # SQLite can report a lock at execute or commit time. Roll back and
+            # retry the whole transaction on a fresh connection only for these
+            # transient errors; schema, I/O, and other failures surface promptly.
+            is_lock_error = _is_sqlite_lock_error(e)
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    # Closing the connection also rolls back any open transaction.
+                    pass
+                conn.close()
+                conn = None
+            if not is_lock_error:
+                raise RuntimeError(f"Error inserting output into the database: {e}") from e
+            # Full jitter spreads ranks that hit the same busy timeout apart,
+            # reducing repeated synchronized attempts against SQLite's writer lock.
+            backoff_limit = min(backoff, _SQLITE_RETRY_MAX_BACKOFF_SECONDS)
+            time.sleep(random.uniform(0.0, backoff_limit))
+            backoff = min(backoff * 2, _SQLITE_RETRY_MAX_BACKOFF_SECONDS)
+        except sqlite3.Error as e:
+            raise RuntimeError(f"Error inserting output into the database: {e}") from e
+        finally:
+            if conn is not None:
+                conn.close()
+
+
+def _is_sqlite_lock_error(error: sqlite3.OperationalError) -> bool:
+    """Return whether an OperationalError is a retryable SQLite lock error."""
+    error_code = getattr(error, "sqlite_errorcode", None)
+    if error_code is not None:
+        base_code = error_code & 0xFF  # Strip extended result-code bits.
+        return base_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    message = str(error).lower()
+    return "database is locked" in message or "database is busy" in message
+
+
+def _enable_wal_mode(db_file: str) -> None:
+    """Enable WAL once before concurrent model-analysis writers start.
+
+    SQLite journal mode is persistent for the database. Changing it from every
+    output connection makes simultaneous MPI ranks contend with one another.
+    """
+    conn = sqlite3.connect(db_file, timeout=_SQLITE_BUSY_TIMEOUT_SECONDS)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.commit()
     except sqlite3.Error as e:
-        raise RuntimeError(f"Error inserting output into the database: {e}")
+        raise RuntimeError(f"Error enabling WAL mode for database '{db_file}': {e}") from e
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
 def _disable_wal_mode(db_file: str) -> None:
     """Disable WAL mode and truncate WAL/SHM files if possible.

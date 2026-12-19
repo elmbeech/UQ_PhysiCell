@@ -5,6 +5,7 @@ import os
 import tempfile
 import pickle
 import sqlite3
+import threading
 import pytest
 import pandas as pd
 import numpy as np
@@ -24,7 +25,9 @@ from uq_physicell.database.ma_db import (
     load_data_unserialized,
     load_structure,
     get_storage_mode,
+    _enable_wal_mode,
 )
+from uq_physicell.database import ma_db
 
 
 @pytest.fixture
@@ -163,7 +166,7 @@ class TestModularLoadFunctions:
         assert 'total_cells_2' in df_unserialized.columns
         assert 'time_0' in df_unserialized.columns
         assert 'max_radius_0' in df_unserialized.columns
-    
+
     def test_load_data_unserialized_filtered(self, sample_database):
         """Test load_data_unserialized with sample filter."""
         df_unserialized = load_data_unserialized(sample_database, sample_ids=[0])
@@ -204,6 +207,70 @@ class TestModularLoadFunctions:
         assert 'SampleID' in ids.columns
         assert 'ReplicateID' in ids.columns
         assert 'Data' not in ids.columns
+
+
+def test_insert_output_waits_for_transient_write_lock(tmp_path, monkeypatch):
+    """A writer blocked by another connection retries and inserts after release."""
+    db_file = str(tmp_path / "locked_output.db")
+    create_structure(db_file)
+    _enable_wal_mode(db_file)
+
+    # Keep the SQLite busy timeout short so the test exercises our retry loop.
+    monkeypatch.setattr(ma_db, "_SQLITE_BUSY_TIMEOUT_SECONDS", 0.02)
+
+    blocker = sqlite3.connect(db_file)
+    blocker.execute("BEGIN IMMEDIATE")
+    started = threading.Event()
+    finished = threading.Event()
+    retry_observed = threading.Event()
+    failures = []
+    original_lock_check = ma_db._is_sqlite_lock_error
+
+    def observe_lock_error(error):
+        is_lock_error = original_lock_check(error)
+        if is_lock_error:
+            retry_observed.set()
+        return is_lock_error
+
+    monkeypatch.setattr(ma_db, "_is_sqlite_lock_error", observe_lock_error)
+
+    def write_output():
+        started.set()
+        try:
+            insert_output(db_file, 17, 3, b"test result", compress=False)
+        except Exception as error:  # captured for assertion in the test thread
+            failures.append(error)
+        finally:
+            finished.set()
+
+    writer = threading.Thread(target=write_output)
+    writer.start()
+    try:
+        assert started.wait(timeout=1)
+        assert retry_observed.wait(timeout=1), "writer should encounter the held lock"
+        assert not finished.is_set(), "writer should still be waiting while the lock is held"
+    finally:
+        blocker.commit()
+        blocker.close()
+        writer.join(timeout=3)
+
+    assert not writer.is_alive()
+    assert failures == []
+    with sqlite3.connect(db_file) as connection:
+        rows = connection.execute(
+            "SELECT SampleID, ReplicateID, Data FROM Output"
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0][:2] == (17, 3)
+    assert bytes(rows[0][2]) == b"test result"
+
+
+def test_insert_output_does_not_retry_non_lock_errors(tmp_path):
+    db_file = str(tmp_path / "missing_output_table.db")
+    sqlite3.connect(db_file).close()
+
+    with pytest.raises(RuntimeError, match="no such table: Output"):
+        insert_output(db_file, 1, 1, b"test result", compress=False)
 
 
 class _FakeTimeStep:

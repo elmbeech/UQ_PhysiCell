@@ -28,7 +28,7 @@ from uq_physicell import PhysiCell_Model
 from .samplers import run_local_sampler, run_global_sampler
 from ..utils.model_wrapper import run_replicate, run_replicate_serializable
 from ..utils.sumstats import _convert_qoi_function_to_string, recreate_qoi_functions
-from ..database.ma_db import create_structure, insert_metadata, insert_param_space, insert_qois, insert_samples, insert_output, check_simulations_db, _disable_wal_mode
+from ..database.ma_db import create_structure, insert_metadata, insert_param_space, insert_qois, insert_samples, insert_output, check_simulations_db, _enable_wal_mode, _disable_wal_mode
 
 
 class ModelAnalysisContext:
@@ -391,6 +391,15 @@ def run_simulations(context: ModelAnalysisContext):
         All_Samples = None
         All_Replicates = None
         All_Parameters = None
+
+    if rank == 0:
+        # Journal mode is persistent. Configure it once before any local or MPI
+        # workers open connections to write their simulation outputs.
+        try:
+            _enable_wal_mode(context.db_path)
+        except Exception as e:
+            context.logger.error(f"Error enabling WAL mode for {context.db_path}: {e}")
+            raise
 
     if use_mpi:
         exist_db = comm.bcast(exist_db, root=0)
